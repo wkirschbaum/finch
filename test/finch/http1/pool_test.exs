@@ -267,5 +267,191 @@ defmodule Finch.HTTP1.PoolTest do
     end
   end
 
+  describe "adapt_conn_max_idle_time" do
+    test "connection discarded after server-specified timeout", %{
+      bypass: bypass,
+      finch_name: finch_name
+    } do
+      ref = make_ref()
+      id = to_string(finch_name) <> "_adapt"
+
+      :telemetry.attach(
+        id,
+        [:finch, :conn_max_idle_time_exceeded],
+        &__MODULE__.forward_telemetry/4,
+        {self(), ref, :conn_max_idle_time_exceeded}
+      )
+
+      start_supervised!(
+        {Finch,
+         name: finch_name,
+         pools: %{
+           default: [
+             protocols: [:http1],
+             count: 1,
+             size: 1,
+             adapt_conn_max_idle_time: 0.85
+           ]
+         }}
+      )
+
+      Bypass.expect(bypass, fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("keep-alive", "timeout=1")
+        |> Plug.Conn.send_resp(200, "OK")
+      end)
+
+      request = Finch.build(:get, endpoint(bypass))
+      assert {:ok, %{status: 200}} = Finch.request(request, finch_name)
+
+      # 1s * 0.85 = 850ms effective timeout, sleep past it
+      Process.sleep(900)
+
+      assert {:ok, %{status: 200}} = Finch.request(request, finch_name)
+      assert_receive {^ref, :conn_max_idle_time_exceeded}
+
+      :telemetry.detach(id)
+    end
+
+    test "connection reused within server-specified timeout", %{
+      bypass: bypass,
+      finch_name: finch_name
+    } do
+      ref = make_ref()
+      id = to_string(finch_name) <> "_reuse"
+
+      :telemetry.attach(
+        id,
+        [:finch, :reused_connection],
+        &__MODULE__.forward_telemetry/4,
+        {self(), ref, :reused}
+      )
+
+      start_supervised!(
+        {Finch,
+         name: finch_name,
+         pools: %{
+           default: [
+             protocols: [:http1],
+             count: 1,
+             size: 1,
+             adapt_conn_max_idle_time: 0.85
+           ]
+         }}
+      )
+
+      Bypass.expect(bypass, fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("keep-alive", "timeout=5")
+        |> Plug.Conn.send_resp(200, "OK")
+      end)
+
+      request = Finch.build(:get, endpoint(bypass))
+      assert {:ok, %{status: 200}} = Finch.request(request, finch_name)
+
+      Process.sleep(100)
+
+      assert {:ok, %{status: 200}} = Finch.request(request, finch_name)
+      assert_receive {^ref, :reused}
+
+      :telemetry.detach(id)
+    end
+
+    test "conn_max_idle_time takes precedence when shorter", %{
+      bypass: bypass,
+      finch_name: finch_name
+    } do
+      ref = make_ref()
+      id = to_string(finch_name) <> "_precedence"
+
+      :telemetry.attach(
+        id,
+        [:finch, :conn_max_idle_time_exceeded],
+        &__MODULE__.forward_telemetry/4,
+        {self(), ref, :conn_max_idle_time_exceeded}
+      )
+
+      start_supervised!(
+        {Finch,
+         name: finch_name,
+         pools: %{
+           default: [
+             protocols: [:http1],
+             count: 1,
+             size: 1,
+             adapt_conn_max_idle_time: 0.85,
+             conn_max_idle_time: 10
+           ]
+         }}
+      )
+
+      Bypass.expect(bypass, fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("keep-alive", "timeout=300")
+        |> Plug.Conn.send_resp(200, "OK")
+      end)
+
+      request = Finch.build(:get, endpoint(bypass))
+      assert {:ok, %{status: 200}} = Finch.request(request, finch_name)
+
+      # 10ms configured < 255s server, so 10ms wins
+      Process.sleep(15)
+
+      assert {:ok, %{status: 200}} = Finch.request(request, finch_name)
+      assert_receive {^ref, :conn_max_idle_time_exceeded}
+
+      :telemetry.detach(id)
+    end
+
+    test "disabled by default — header ignored", %{
+      bypass: bypass,
+      finch_name: finch_name
+    } do
+      ref = make_ref()
+      id = to_string(finch_name) <> "_disabled"
+
+      :telemetry.attach(
+        id,
+        [:finch, :reused_connection],
+        &__MODULE__.forward_telemetry/4,
+        {self(), ref, :reused}
+      )
+
+      start_supervised!(
+        {Finch,
+         name: finch_name,
+         pools: %{
+           default: [
+             protocols: [:http1],
+             count: 1,
+             size: 1
+           ]
+         }}
+      )
+
+      Bypass.expect(bypass, fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("keep-alive", "timeout=1")
+        |> Plug.Conn.send_resp(200, "OK")
+      end)
+
+      request = Finch.build(:get, endpoint(bypass))
+      assert {:ok, %{status: 200}} = Finch.request(request, finch_name)
+
+      # Sleep past the server's 1s timeout — but feature is off so connection should be reused
+      Process.sleep(1100)
+
+      assert {:ok, %{status: 200}} = Finch.request(request, finch_name)
+      assert_receive {^ref, :reused}
+
+      :telemetry.detach(id)
+    end
+  end
+
+  @doc false
+  def forward_telemetry(_event, _measurements, _meta, {pid, ref, msg}) do
+    send(pid, {ref, msg})
+  end
+
   defp pool(%{port: port}), do: Finch.Pool.from_name({:http, "localhost", port, :default})
 end

@@ -76,6 +76,19 @@ defmodule Finch do
       """,
       default: :infinity
     ],
+    adapt_conn_max_idle_time: [
+      type: {:custom, __MODULE__, :cast_adapt_conn_max_idle_time, []},
+      doc: """
+      When set to a float between 0 and 1, Finch will parse the `Keep-Alive: timeout=N` \
+      header from HTTP/1 responses and use it to dynamically limit connection idle time. \
+      The float represents the safety margin applied to the server's timeout \
+      (e.g. `0.85` means use 85% of the advertised timeout). The effective idle \
+      time will be `min(conn_max_idle_time, server_timeout * safety_margin)`. \
+      Set to `false` to disable. \
+      This helps prevent stale connection errors without requiring manual timeout tuning.
+      """,
+      default: false
+    ],
     start_pool_metrics?: [
       type: :boolean,
       doc: "When true, pool metrics will be collected and available through `get_pool_status/2`",
@@ -437,10 +450,20 @@ defmodule Finch do
       count: valid[:count],
       conn_opts: conn_opts,
       conn_max_idle_time: to_native(valid[:conn_max_idle_time]),
+      adapt_conn_max_idle_time: valid[:adapt_conn_max_idle_time],
       pool_max_idle_time: valid[:pool_max_idle_time],
       start_pool_metrics?: valid[:start_pool_metrics?]
     }
   end
+
+  @doc false
+  def cast_adapt_conn_max_idle_time(false), do: {:ok, false}
+
+  def cast_adapt_conn_max_idle_time(value) when is_float(value) and value > 0 and value < 1,
+    do: {:ok, value}
+
+  def cast_adapt_conn_max_idle_time(value),
+    do: {:error, "expected false or a float between 0 and 1, got: #{inspect(value)}"}
 
   defp to_native(:infinity), do: :infinity
   defp to_native(time), do: System.convert_time_unit(time, :millisecond, :native)

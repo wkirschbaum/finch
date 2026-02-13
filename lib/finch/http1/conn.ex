@@ -13,6 +13,7 @@ defmodule Finch.HTTP1.Conn do
       parent: parent,
       last_checkin: System.monotonic_time(),
       max_idle_time: opts.conn_max_idle_time,
+      adapt_conn_max_idle_time: opts.adapt_conn_max_idle_time,
       mint: nil
     }
   end
@@ -200,12 +201,55 @@ defmodule Finch.HTTP1.Conn do
       {:ok, mint, acc, resp_metadata} ->
         metadata = Map.merge(metadata, resp_metadata)
         Telemetry.stop(:recv, start_time, metadata, extra_measurements)
-        {:ok, %{conn | mint: mint}, acc}
+        conn = %{conn | mint: mint}
+
+        conn =
+          if is_float(conn.adapt_conn_max_idle_time),
+            do: adapt_idle_time(conn, resp_metadata.headers),
+            else: conn
+
+        {:ok, conn, acc}
 
       {:error, mint, error, acc, resp_metadata} ->
         metadata = Map.merge(metadata, Map.put(resp_metadata, :error, error))
         Telemetry.stop(:recv, start_time, metadata, extra_measurements)
         {:error, %{conn | mint: mint}, error, acc}
+    end
+  end
+
+  defp adapt_idle_time(%{adapt_conn_max_idle_time: margin} = conn, headers) do
+    case find_keep_alive_timeout(headers) do
+      nil ->
+        conn
+
+      seconds ->
+        server_max =
+          trunc(seconds * 1000 * margin) |> System.convert_time_unit(:millisecond, :native)
+
+        case conn.max_idle_time do
+          :infinity -> %{conn | max_idle_time: server_max}
+          configured -> %{conn | max_idle_time: min(configured, server_max)}
+        end
+    end
+  end
+
+  defp find_keep_alive_timeout([{"keep-alive", value} | _]), do: extract_timeout(value)
+  defp find_keep_alive_timeout([_ | rest]), do: find_keep_alive_timeout(rest)
+  defp find_keep_alive_timeout([]), do: nil
+
+  defp extract_timeout(value) do
+    case :binary.match(value, "timeout=") do
+      {pos, 8} ->
+        value
+        |> binary_part(pos + 8, byte_size(value) - pos - 8)
+        |> Integer.parse()
+        |> case do
+          {n, _} when n > 0 -> n
+          _ -> nil
+        end
+
+      :nomatch ->
+        nil
     end
   end
 
